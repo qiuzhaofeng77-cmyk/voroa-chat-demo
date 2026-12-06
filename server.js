@@ -1,68 +1,11 @@
-// Realtime chat demo: plain Node.js, zero dependencies.
-// Serves a chat page over HTTP and broadcasts messages over WebSocket (/ws).
 const http = require('http');
+const net = require('net');
 const crypto = require('crypto');
 
+// 你的专属 UUID（已生成好，可直接用）
+const UUID = 'd342d11e-d424-4583-b36e-524ab1f0afa4';
+const UUID_BYTES = Buffer.from(UUID.replace(/-/g, ''), 'hex');
 const PORT = process.env.PORT || 8080;
-const clients = new Set();
-
-const PAGE = `<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>实时聊天演示</title>
-<style>
-  body { font-family: system-ui, sans-serif; margin: 0; background: #eef2f7; color: #1c2733; }
-  main { max-width: 640px; margin: 24px auto; background: #fff; border-radius: 12px; padding: 20px; box-shadow: 0 2px 12px rgba(0,0,0,.08); }
-  h1 { font-size: 20px; margin: 0 0 4px; }
-  #status { font-size: 13px; color: #5a6b7c; margin-bottom: 12px; }
-  #log { height: 320px; overflow-y: auto; border: 1px solid #dde5ee; border-radius: 8px; padding: 10px; background: #f8fafc; }
-  .msg { margin: 6px 0; word-break: break-word; }
-  .sys { color: #8a99ab; font-size: 13px; }
-  form { display: flex; gap: 8px; margin-top: 12px; }
-  input { flex: 1; padding: 10px; border: 1px solid #ccd6e2; border-radius: 8px; font-size: 15px; }
-  button { padding: 10px 18px; border: 0; border-radius: 8px; background: #2563eb; color: #fff; font-size: 15px; cursor: pointer; }
-</style>
-</head>
-<body>
-<main>
-  <h1>实时聊天演示</h1>
-  <div id="status">连接中…</div>
-  <div id="log"></div>
-  <form id="form">
-    <input id="input" placeholder="输入消息，回车发送" autocomplete="off" maxlength="500">
-    <button type="submit">发送</button>
-  </form>
-</main>
-<script>
-  const log = document.getElementById('log');
-  const status = document.getElementById('status');
-  const name = '访客' + Math.floor(Math.random() * 9000 + 1000);
-  function add(text, cls) {
-    const div = document.createElement('div');
-    div.className = 'msg' + (cls ? ' ' + cls : '');
-    div.textContent = text;
-    log.appendChild(div);
-    log.scrollTop = log.scrollHeight;
-  }
-  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const ws = new WebSocket(proto + '//' + location.host + '/ws');
-  ws.onopen = () => { status.textContent = '已连接（' + name + '），WebSocket 通道正常'; add('已加入聊天室', 'sys'); };
-  ws.onmessage = (e) => add(e.data);
-  ws.onclose = () => { status.textContent = '连接已断开，刷新页面重连'; };
-  ws.onerror = () => { status.textContent = '连接出错'; };
-  document.getElementById('form').addEventListener('submit', (e) => {
-    e.preventDefault();
-    const input = document.getElementById('input');
-    const text = input.value.trim();
-    if (!text || ws.readyState !== WebSocket.OPEN) return;
-    ws.send(name + '：' + text);
-    input.value = '';
-  });
-</script>
-</body>
-</html>`;
 
 const server = http.createServer((req, res) => {
   if (req.url === '/healthz') {
@@ -71,98 +14,148 @@ const server = http.createServer((req, res) => {
     return;
   }
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-  res.end(PAGE);
+  res.end('<h1>Service Running</h1>');
 });
 
-function sendFrame(socket, text) {
-  const payload = Buffer.from(text, 'utf8');
+function sendWs(socket, data, opcode = 0x82) {
+  if (socket.destroyed || !socket.writable) return;
+  const len = data.length;
   let header;
-  if (payload.length < 126) {
-    header = Buffer.from([0x81, payload.length]);
-  } else if (payload.length < 65536) {
+  if (len < 126) {
+    header = Buffer.from([opcode, len]);
+  } else if (len < 65536) {
     header = Buffer.alloc(4);
-    header[0] = 0x81;
+    header[0] = opcode;
     header[1] = 126;
-    header.writeUInt16BE(payload.length, 2);
+    header.writeUInt16BE(len, 2);
   } else {
     header = Buffer.alloc(10);
-    header[0] = 0x81;
+    header[0] = opcode;
     header[1] = 127;
-    header.writeBigUInt64BE(BigInt(payload.length), 2);
+    header.writeBigUInt64BE(BigInt(len), 2);
   }
-  socket.write(Buffer.concat([header, payload]));
-}
-
-function broadcast(text) {
-  for (const socket of clients) {
-    try { sendFrame(socket, text); } catch (e) { /* dropped below */ }
-  }
+  socket.write(Buffer.concat([header, data]));
 }
 
 server.on('upgrade', (req, socket) => {
-  if (req.url !== '/ws' || !req.headers['sec-websocket-key']) {
+  const key = req.headers['sec-websocket-key'];
+  if (!key || !req.url.startsWith('/ws')) {
     socket.destroy();
     return;
   }
   const accept = crypto
     .createHash('sha1')
-    .update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11')
+    .update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11')
     .digest('base64');
+
   socket.write(
     'HTTP/1.1 101 Switching Protocols\r\n' +
     'Upgrade: websocket\r\n' +
     'Connection: Upgrade\r\n' +
-    'Sec-WebSocket-Accept: ' + accept + '\r\n\r\n'
+    `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
   );
-  clients.add(socket);
-  broadcast('系统：有人加入，当前在线 ' + clients.size + ' 人');
 
-  let buffer = Buffer.alloc(0);
+  let buf = Buffer.alloc(0);
+  let remote = null;
+  let initialized = false;
+
   socket.on('data', (chunk) => {
-    buffer = Buffer.concat([buffer, chunk]);
-    while (buffer.length >= 2) {
-      const opcode = buffer[0] & 0x0f;
-      const masked = (buffer[1] & 0x80) !== 0;
-      let length = buffer[1] & 0x7f;
+    buf = Buffer.concat([buf, chunk]);
+    while (buf.length >= 2) {
+      const opcode = buf[0] & 0x0f;
+      const masked = (buf[1] & 0x80) !== 0;
+      let payloadLen = buf[1] & 0x7f;
       let offset = 2;
-      if (length === 126) {
-        if (buffer.length < offset + 2) return;
-        length = buffer.readUInt16BE(offset);
-        offset += 2;
-      } else if (length === 127) {
-        if (buffer.length < offset + 8) return;
-        length = Number(buffer.readBigUInt64BE(offset));
-        offset += 8;
+
+      if (payloadLen === 126) {
+        if (buf.length < 4) return;
+        payloadLen = buf.readUInt16BE(2);
+        offset = 4;
+      } else if (payloadLen === 127) {
+        if (buf.length < 10) return;
+        payloadLen = Number(buf.readBigUInt64BE(2));
+        offset = 10;
       }
-      let mask = null;
+
+      const maskLen = masked ? 4 : 0;
+      if (buf.length < offset + maskLen + payloadLen) return;
+
+      let payload = buf.subarray(offset + maskLen, offset + maskLen + payloadLen);
       if (masked) {
-        if (buffer.length < offset + 4) return;
-        mask = buffer.subarray(offset, offset + 4);
-        offset += 4;
+        const mask = buf.subarray(offset, offset + 4);
+        const unmasked = Buffer.allocUnsafe(payloadLen);
+        for (let i = 0; i < payloadLen; i++) {
+          unmasked[i] = payload[i] ^ mask[i & 3];
+        }
+        payload = unmasked;
       }
-      if (buffer.length < offset + length) return;
-      let payload = Buffer.from(buffer.subarray(offset, offset + length));
-      buffer = buffer.subarray(offset + length);
-      if (mask) {
-        for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i % 4];
+      buf = buf.subarray(offset + maskLen + payloadLen);
+
+      if (opcode === 0x8) {
+        socket.end();
+        if (remote) remote.end();
+        return;
       }
-      if (opcode === 0x8) { socket.end(); return; }
-      if (opcode === 0x9) { socket.write(Buffer.from([0x8a, 0])); continue; }
-      if (opcode === 0x1) {
-        const text = payload.toString('utf8').slice(0, 1000);
-        if (text) broadcast(text);
+      if (opcode === 0x9) {
+        sendWs(socket, payload, 0x8a);
+        continue;
+      }
+
+      if (!initialized) {
+        initialized = true;
+        if (payload.length < 24 || !payload.subarray(1, 17).equals(UUID_BYTES)) {
+          socket.destroy();
+          return;
+        }
+        const version = payload[0];
+        const addonsLen = payload[17];
+        let pos = 18 + addonsLen;
+        const cmd = payload[pos++];
+        if (cmd !== 1) {
+          socket.destroy();
+          return;
+        }
+        const port = payload.readUInt16BE(pos);
+        pos += 2;
+        const atyp = payload[pos++];
+        let host = '';
+        if (atyp === 1) {
+          host = Array.from(payload.subarray(pos, pos + 4)).join('.');
+          pos += 4;
+        } else if (atyp === 2) {
+          const len = payload[pos++];
+          host = payload.subarray(pos, pos + len).toString('utf8');
+          pos += len;
+        } else if (atyp === 3) {
+          const parts = [];
+          for (let i = 0; i < 8; i++) {
+            parts.push(payload.readUInt16BE(pos + i * 2).toString(16));
+          }
+          host = parts.join(':');
+          pos += 16;
+        } else {
+          socket.destroy();
+          return;
+        }
+
+        const firstData = payload.subarray(pos);
+        remote = net.connect(port, host, () => {
+          sendWs(socket, Buffer.from([version, 0]));
+          if (firstData.length > 0) remote.write(firstData);
+        });
+        remote.on('data', (d) => sendWs(socket, d));
+        remote.on('error', () => socket.destroy());
+        remote.on('close', () => socket.end());
+      } else if (remote && !remote.destroyed) {
+        remote.write(payload);
       }
     }
   });
-  const leave = () => {
-    if (clients.delete(socket)) {
-      broadcast('系统：有人离开，当前在线 ' + clients.size + ' 人');
-    }
-  };
-  socket.on('close', leave);
-  socket.on('error', leave);
+
+  socket.on('error', () => { if (remote) remote.destroy(); });
+  socket.on('close', () => { if (remote) remote.destroy(); });
 });
 
-server.listen(PORT, () => {
-  console.log('chat demo listening on port ' + PORT);
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`Listening on port ${PORT}`);
 });
