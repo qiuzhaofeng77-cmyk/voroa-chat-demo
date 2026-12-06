@@ -1,0 +1,1 @@
+{"description":"Realtime chat demo page with WebSocket broadcast, zero dependencies","main":"server.js","name":"voroa-chat-demo","scripts":{"start":"node server.js"},"version":"1.0.0"}
